@@ -3877,6 +3877,7 @@ const ROAD = 182; // STRADE DEL LIVELLO 1 PIÙ LARGHE DEL 30% (erano 140 unità)
 const WALK = 100; // fascia del sagrato: tutto l'isolato attorno al palazzo è marciapiede lastronato
 const BLOCK = CELL - ROAD - WALK;
 const PLAYER_SPEED = 190; // ancora +20%: 190 unità/s (erano 158)
+const ENEMY_CAP_RATIO = 0.90; // TETTO DEI NEMICI: mai oltre il 90% della velocità dell'eroe, in ogni livello
 const MAX_HP = 120; // barra della vita più lunga del 20%: 120 invece di 100, così ogni contatto toglie meno energia
 const MAG_SIZE = 24; // raffica più fitta: caricatore più capiente
 const RESERVE_MAX = 108;
@@ -5619,13 +5620,11 @@ function spawnBoss(game) {
 	state.slamT = 2.6;
 	hud.bossBg = scene.add.rectangle(PIT_X, PIT_Y - 70, 206, 14, 0x1b2026).setDepth(960).setStrokeStyle(2, 0x0e1114);
 	hud.bossBar = scene.add.rectangle(PIT_X, PIT_Y - 70, 200, 10, 0xff3b30).setOrigin(0, 0.5).setDepth(961);
-	// fine della genesi: dieci secondi esatti, poi si torna a giocare
-	scene.time.delayedCall(10000, () => {
-		state.cine = false;
-		game.camera.startFollow(hero, true, 0.14, 0.14);
-		Studio.ui.banner(WORDS.bossArriva, { sub: WORDS.bossGenesi, color: '#ff3b30', ms: 2400 });
-		Studio.shake(game, 300, 0.01);
-	});
+	// fine della genesi: dieci secondi esatti, contati da updateBossSequence.
+	// Nessun timer della scena decide la fine della cine: la partita riprende
+	// sempre, anche se un'animazione non si chiude.
+	state.cineKind = 'genesis';
+	state.bossSeqT = 0;
 }
 
 function damageBoss(game, n) {
@@ -5718,12 +5717,17 @@ function bossDefeated(game) {
 	tintVita();
 	game.emit('boss', { stelle: game.score });
 	Studio.ui.banner(WORDS.bossUcciso, { sub: WORDS.cancelloApri, color: '#7fe3ff', ms: 2200 });
-	// finita l'esplosione (a velocita' normale) il cancello si apre e l'eroe esce
-	scene.time.delayedCall(1600, () => {
-		if (!scene) return;
-		openGate(game);
-		scene.time.delayedCall(1200, () => startExit(game));
-	});
+	// LA SEQUENZA DI MORTE non usa più timer di scena: la conduce updateBossSequence
+	// a tempo di update (esplosione → cancello aperto → eroe verso il cancello →
+	// vittoria). Il fattore di tempo viene riportato a 1 e il gioco non resta mai
+	// congelato, anche se l'esplosione o un tween non finiscono.
+	state.bossPhase = 'dying';
+	state.bossSeqT = 0;
+	state.finalT = 0;
+	state.finalEnded = false;
+	state.cine = true;
+	state.cineKind = 'boss';
+	resetTimeScale();
 }
 
 // Il cancello si apre a FINE TEMPO (0:00): le due ante scorrono dentro il muro, si accende
@@ -5838,12 +5842,19 @@ function startLevel(game, n) {
 	state.gunT = 0;
 	state.gunKick = 0;
 	state.cine = false;
+	state.cineKind = '';
+	state.bossPhase = 'none';
+	state.bossSeqT = 0;
+	state.endT = 0;
 	state.autoWalk = false;
 	state.exit = false;
 	state.bossDead = false;
 	state.bossSpawned = false;
 	state.musicMuted = false;
-	if (scene && scene.tweens) scene.tweens.timeScale = 1;
+	state.finalT = 0;
+	state.finalEnded = false;
+	// ogni livello riparte con i fattori di tempo a 1 (nessun rallenty ereditato)
+	resetTimeScale();
 	victoryShown = false;
 	if (cemHole) {
 		scene.tweens.killTweensOf(cemHole);
@@ -5879,6 +5890,10 @@ function startLevel(game, n) {
 	hud.bossBg = null;
 	hud.bossBar = null;
 	hero.setPosition(START_X, START_Y);
+	// il corpo fisico torna SEMPRE attivo: nella camminata finale dell'uscita era
+	// stato spento, e senza questo l'eroe resterebbe immobile alla partita dopo
+	hero.body.enable = true;
+	hero.setVisible(true);
 	hero.body.setVelocity(0, 0);
 	hero.setAlpha(1);
 	hero.setTexture('hero_down0');
@@ -6053,6 +6068,11 @@ Kit.createGame({
 			mani: state.swordT > 0 ? 'spada nella destra, fucile nella sinistra' : state.gunT > 0 ? 'fucile nella sinistra, spada nella destra' : 'spada nella destra + fucile nella sinistra',
 			corpo: hero ? hero.texture.key : '',
 			cine: !!state.cine,
+			faseBoss: state.bossPhase || 'none',
+			velocita: clock && gameRef ? Math.round(enemySpeedOf(gameRef, zdef('uomo'))) : 0,
+			velocitaEroe: PLAYER_SPEED,
+			tettoNemici: Math.round(PLAYER_SPEED * ENEMY_CAP_RATIO),
+			salitaVelocita: clock && gameRef ? Math.round(enemySpeedFactor(gameRef) * 100) / 100 : 0,
 			cancello: state.gateOpen ? 'aperto' : 'chiuso',
 			luci: state.gateOpen ? 'verdi' : 'rosse',
 			cancelloX: WALL_X,
@@ -8081,14 +8101,47 @@ function pickKind(elapsed, r) {
 	return 'uomo';
 }
 
+// VELOCITÀ DEI NEMICI NEL CORSO DEL LIVELLO.
+// La velocità sale con continuità FIN DAL PRIMO SECONDO del livello (a 3:00) e
+// porta OGNI nemico al TETTO del 90% della velocità dell'eroe quando restano
+// 1:00, poi resta ferma lì fino a 0:00. Nessun nemico supera mai quel tetto.
+//
+// Fattore della salita, da 0 a 1: 0 a inizio livello (3:00), 1 esatto a 1:00
+// dal termine.
+// Il tempo rimasto si legge dal timer di gioco (clock.left); se il timer non è
+// disponibile si ripiega sul tempo trascorso, così la salita non si blocca mai.
+function enemySpeedFactor(game) {
+	const elapsed = game && isFinite(game.elapsed) ? game.elapsed : 0;
+	const left = clock && isFinite(clock.left) ? clock.left : 180 - elapsed;
+	// SALITA LINEARE: dal via (restano 3:00, p = 0) alla soglia di 1:00 dal termine
+	// (p = 1) la velocità cresce con pendenza costante, senza scatti né pause; da
+	// 1:00 a 0:00 il fattore resta fermo a 1, quindi la velocità non cambia più.
+	const p = Phaser.Math.Clamp((180 - left) / 120, 0, 1);
+	return p;
+}
+
+function enemySpeedOf(game, def) {
+	const mult = def && def.speed ? def.speed : 1;
+	// velocità di partenza del tipo di nemico, FISSA: la salita viene tutta dal
+	// fattore lineare, così la curva è una retta esatta dall'inizio del livello
+	const raw = 46 * mult;
+	const k = enemySpeedFactor(game);
+	// interpolazione lineare verso il TETTO: a k = 1 ogni nemico vale esattamente il
+	// 90% della velocità dell'eroe; il Math.min garantisce che non lo superi mai
+	// (vale in tutti e tre i livelli, perché dipende solo dal timer del livello)
+	const cap = PLAYER_SPEED * ENEMY_CAP_RATIO;
+	return Math.min(cap, raw + (cap - raw) * k);
+}
+
 function updateZombies(game, dt) {
-	const base = 46 * (1 + 0.3 * Math.min(1, game.elapsed / 150));
 	const list = zombies.getChildren();
 	for (const z of list) {
 		if (!z.active) continue;
 		const def = z.def || zdef(z.kind);
 		z.def = def;
-		z.brain.speed = base * def.speed;
+		// la salita di velocità vale anche per il ritmo delle gambe (vedi sotto)
+		z.brain.speed = enemySpeedOf(game, def);
+		state.speedK = enemySpeedFactor(game);
 		z.brain.chase(hero).avoid(list.filter((o) => o !== z)).move(dt);
 		const v = z.body.velocity;
 		if (v.length() < z.brain.speed * 0.45) {
@@ -8103,7 +8156,10 @@ function updateZombies(game, dt) {
 		if (v.length() > 6) z.face = faceDir(v.x, v.y);
 		// nessuno zombi cammina sui palazzi o sopra le auto: lo si riporta a terra
 		keepOutOfBuildings(z);
-		const f = Math.floor((game.elapsed * def.anim + z.x * 0.01) % 2);
+		// le gambe corrono più veloci quando la salita di velocità le spinge: la
+		// corsa che cresce si vede a schermo, non solo sul movimento
+		const animK = 0.8 + 0.6 * (state.speedK || 0);
+		const f = Math.floor((game.elapsed * def.anim * animK + z.x * 0.01) % 2);
 		z.setTexture(def.key + '_' + z.face + f);
 	}
 }
@@ -8123,6 +8179,19 @@ function onZombieTouch(h, z) {
 	// niente zoom della camera a metà partita (bombe, tremolii e scossoni non la ingrandiscono)
 	keepCameraZoom(game);
 	guardBuildings();
+	// GENESI del boss e SEQUENZA FINALE (esplosione, cancello, uscita dell'eroe):
+	// avanzano qui, col tempo di update, prima del blocco della cine. Così nessun
+	// timer di scena o tween rallentato può lasciare la partita congelata.
+	updateBossSequence(game, dt);
+	// rete di sicurezza sulla vittoria: se la schermata finale non chiude la partita
+	// da sola, la si chiude comunque dopo due secondi e mezzo
+	if (victoryShown && game.phase === 'playing' && !state.finalEnded) {
+		state.endT = (state.endT || 0) + dt;
+		if (state.endT > 2.5) {
+			state.finalEnded = true;
+			game.end({ hasWon: true, message: WORDS.vinto + ' — ' + WORDS.gameOver });
+		}
+	}
 	if (state.cine) return;
 	// Il timer scorre finché il cancello resta chiuso e il boss non è ancora salito.
 	if (!state.gateOpen && !state.bossSpawned) clock.tick(dt);
@@ -11264,37 +11333,109 @@ function setCemActive(on) {
 // dell'eroe che attraversa il cancello aperto. Poi «Hai liberato la città
 // dagli zombie!» e «GAME OVER».
 // ---------------------------------------------------------------------------
+// Riallinea a 1 i fattori di tempo della scena (tween e orologio) e della fisica:
+// dopo un colpo, un'esplosione o un effetto non resta mai un rallentatore attivo.
+function resetTimeScale() {
+	if (!scene) return;
+	if (scene.tweens && scene.tweens.timeScale !== 1) scene.tweens.timeScale = 1;
+	if (scene.time && scene.time.timeScale !== 1) scene.time.timeScale = 1;
+	if (scene.physics && scene.physics.world && scene.physics.world.timeScale !== 1) scene.physics.world.timeScale = 1;
+}
+
+// Fine della cine di genesi del boss: si torna a giocare e il boss è in scena.
+function endBossGenesis(game) {
+	if (!state.cine || state.cineKind !== 'genesis') return;
+	state.cine = false;
+	state.cineKind = '';
+	state.bossSeqT = 0;
+	resetTimeScale();
+	if (game.camera.startFollow) game.camera.startFollow(hero, true, 0.14, 0.14);
+	Studio.ui.banner(WORDS.bossArriva, { sub: WORDS.bossGenesi, color: '#ff3b30', ms: 2400 });
+	Studio.shake(game, 300, 0.01);
+}
+
+// SEQUENZA FINALE guidata dal tempo di update (nessun timer di scena):
+// 'dying' esplosione → il cancello si apre appena scade il tempo della fase, anche
+// se l'animazione non è finita; 'toGate' → l'eroe si prepara; 'exit' → l'eroe
+// cammina verso il prato e poi arriva la schermata di vittoria.
+function updateBossSequence(game, dt) {
+	// la genesi del boss (dieci secondi di cine) si chiude da qui
+	if (state.cine && state.cineKind === 'genesis') {
+		state.bossSeqT = (state.bossSeqT || 0) + dt;
+		if (state.bossSeqT >= 10) endBossGenesis(game);
+		return;
+	}
+	// da qui in poi la morte del boss è in corso: se la fase fosse rimasta vuota
+	// (per un colpo arrivato durante la genesi) la si avvia comunque qui
+	if (state.bossDead && (!state.bossPhase || state.bossPhase === 'none')) {
+		state.bossPhase = 'dying';
+		state.bossSeqT = 0;
+	}
+	const phase = state.bossPhase;
+	if (phase !== 'dying' && phase !== 'toGate' && phase !== 'exit') return;
+	// nessun rallentatore attivo: il fattore di tempo torna a 1 a ogni fotogramma
+	resetTimeScale();
+	state.bossSeqT = (state.bossSeqT || 0) + dt;
+	state.finalT = (state.finalT || 0) + dt;
+	// WATCHDOG: dopo dodici secondi la sequenza si chiude comunque, qualunque cosa
+	// sia andata storta (tween interrotto, timer perso, eroe non disponibile)
+	if (state.finalT >= 12) {
+		openGate(game);
+		finishFinalSequence(game);
+		return;
+	}
+	if (phase === 'dying' && state.bossSeqT >= 1.6) {
+		// il cancello si apre comunque: l'esplosione può continuare sotto
+		openGate(game);
+		state.bossPhase = 'toGate';
+		state.bossSeqT = 0;
+	} else if (phase === 'toGate' && state.bossSeqT >= 1.2) {
+		startExit(game);
+	} else if (phase === 'exit') {
+		if (hero && hero.active) {
+			// l'eroe cammina verso il cancello: posizione scritta a mano, non con un tween
+			hero.x = Math.min(WALL_X + 215, hero.x + 210 * dt);
+			const f = Math.floor(state.bossSeqT * 8) % 4;
+			hero.setTexture('hero_right' + f);
+			if (random() < 0.14) {
+				Studio.burst(game, hero.x - 14, hero.y + 18, { color: ['#c9d2d8', '#8d949b'], count: 2, speed: 60 });
+			}
+			if (hero.x >= WALL_X + 200 || state.bossSeqT > 4) finishFinalSequence(game);
+		} else {
+			finishFinalSequence(game);
+		}
+	}
+}
+
+// Passaggio all'uscita: l'eroe è di nuovo visibile e punta al cancello aperto.
+// Non c'è nessuna attesa su un timer: la camminata la muove updateBossSequence.
 function startExit(game) {
 	if (state.exit || !hero || !scene) return;
 	state.exit = true;
 	state.cine = true;
+	state.bossPhase = 'exit';
+	state.bossSeqT = 0;
+	resetTimeScale();
 	hero.body.setVelocity(0, 0);
 	hero.body.enable = false;
-	hero.setVisible(false);
+	hero.setVisible(true);
+	hero.setAlpha(1);
+	hero.setPosition(WALL_X - 175, GATE_Y);
+	state.face = 'right';
+	state.moving = true;
+	hero.setTexture('hero_right0');
 	game.camera.stopFollow();
-	game.camera.pan(WALL_X - 40, GATE_Y, 900, 'Sine.easeInOut');
+	if (game.camera.pan) game.camera.pan(WALL_X - 40, GATE_Y, 900, 'Sine.easeInOut');
+	Studio.burst(game, WALL_X - 160, GATE_Y + 20, { color: ['#c9d2d8', '#8d949b'], count: 8, speed: 90 });
 	Studio.sfx('reload', { volume: 0.4 });
-	scene.time.delayedCall(950, () => {
-		if (!scene || !hero || !hero.active) return;
-		hero.setVisible(true);
-		hero.setPosition(WALL_X - 175, GATE_Y);
-		state.face = 'right';
-		state.moving = true;
-		hero.setTexture('hero_right0');
-		Studio.burst(game, WALL_X - 160, GATE_Y + 20, { color: ['#c9d2d8', '#8d949b'], count: 8, speed: 90 });
-		scene.tweens.add({ targets: hero, x: WALL_X + 210, duration: 1800, ease: 'Sine.easeInOut' });
-		Studio.sfx('whoosh', { volume: 0.3 });
-	});
-	scene.time.delayedCall(2900, () => victoryScreen(game));
+	Studio.sfx('whoosh', { volume: 0.3 });
 }
 
 function victoryScreen(game) {
 	const msg = WORDS.vinto + ' — ' + WORDS.gameOver;
-	if (victoryShown) {
-		game.end({ hasWon: true, message: msg });
-		return;
-	}
+	if (victoryShown) return;
 	victoryShown = true;
+	state.endT = 0;
 	const vw = game.view.width;
 	const vh = game.view.height;
 	Studio.sfx('win');
@@ -11328,7 +11469,14 @@ function victoryScreen(game) {
 	// L'applauso resta anche qui (unico punto in cui la scritta GAME OVER compare
 	// nella scena di uscita dal cancello): non si sovrappone a quello di nextLevel,
 	// perché il ramo hasWon finale o passa di qui o passa di là, mai da entrambi.
-	scene.time.delayedCall(2400, () => game.end({ hasWon: true, message: msg }));
+	// chiusura garantita anche se il conteggio di update non arrivasse: dopo 2,6 s
+	// la partita si chiude da qui, una sola volta
+	scene.time.delayedCall(2600, () => {
+		if (game.phase === 'playing' && !state.finalEnded) {
+			state.finalEnded = true;
+			game.end({ hasWon: true, message: msg });
+		}
+	});
 }
 // ---------------------------------------------------------------------------
 // CHIOME IN PRIMO PIANO (parco e cimitero).
